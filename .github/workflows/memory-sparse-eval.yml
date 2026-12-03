@@ -1,0 +1,223 @@
+name: memory-sparse-eval
+# ЗАМЕР sparse-руки bge-m3 на тех же 36 запросах, что дали #27 = 0,7952.
+#
+# Зачем: отчёт 2026-11-26 назвал это единственным незамеренным резервом роста.
+# Три промаха памяти (1952 / 2087 / 2101) проигрывают лексической руке, а sparse —
+# это лексика, взвешенная самой bge-m3, а не частотой в корпусе.
+# Источник приёма: BAAI/bge-m3, FlagEmbedding research/BGE_M3 (hybrid = dense + sparse + реранк).
+#
+# Два прогона в одном шаге, чтобы сравнение было честным:
+#   A) ПФ_СПАРС=0 — контроль. Обязан повторить #27 (0,852 | 0,783 | 0,749).
+#      Не повторил — значит сломана схема, и результат B недействителен.
+#   B) ПФ_СПАРС=1 с перебором веса руки — чистый вклад новой руки.
+#
+# В песочнице агента не запускается: torch bge-m3 требует mmap 2,27 ГБ при лимите 2 ГБ.
+on:
+  workflow_dispatch:
+    inputs:
+      vectors:
+        description: "skip = готовые векторы #27 | bge1024 = пересчитать торчем"
+        required: false
+        default: "skip"
+      sparse_weight:
+        description: "вес sparse-руки через запятую (перебор)"
+        required: false
+        default: "0.2,0.3,0.4,0.6"
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: "1"
+  LC_ALL: C.UTF-8
+  TOKENIZERS_PARALLELISM: "false"
+
+jobs:
+  sparse:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Зависимости
+        run: |
+          pip install --quiet --upgrade pip
+          pip install --quiet onnxruntime==1.19.2 transformers tokenizers sentencepiece pymorphy3 numpy
+          pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu || pip install --quiet torch
+          pip install --quiet FlagEmbedding || echo "FlagEmbedding не встал — сработает ручной путь через transformers"
+          python -c "import torch, transformers; print('torch', torch.__version__, 'transformers', transformers.__version__)"
+          free -m | head -2
+
+      - name: Забрать движок, векторы #27, наборы, спарс-руку
+        env:
+          PAT: ${{ secrets.HRANILISHE_PAT }}
+        run: |
+          mkdir -p движок/данные
+          python - <<'PY'
+          import os, urllib.request, urllib.parse
+          пат = os.environ["PAT"]
+          def raw(путь, куда, минимум=1):
+              url = ("https://raw.githubusercontent.com/Ayt1741/hranilishe/main/"
+                     + urllib.parse.quote(путь))
+              req = urllib.request.Request(url, headers={"User-Agent": "arena",
+                                                        "Authorization": f"Bearer {пат}"})
+              данные = urllib.request.urlopen(req, timeout=300).read()
+              if len(данные) < минимум:
+                  raise SystemExit(f"{куда}: {len(данные)} байт, ждали ≥{минимум}")
+              open(куда, "wb").write(данные); print(куда, len(данные), "байт")
+          raw("движок/engine.py", "движок/engine.py", 50000)
+          raw("движок/перефразы.json", "движок/перефразы.json")
+          raw("движок/перефразы-20.json", "движок/перефразы-20.json")
+          raw("движок/наборы.json", "движок/наборы.json", 10)
+          raw("движок/результат/вект-записи.npy", "движок/данные/вект-записи.npy", 1_000_000)
+          raw("движок/результат/вект-записи_ном.npy", "движок/данные/вект-записи_ном.npy", 1000)
+          raw("движок/данные/вект-вопросы.npy", "движок/данные/вект-вопросы.npy", 100000)
+          raw("движок/данные/вект-вопросы_ном.npy", "движок/данные/вект-вопросы_ном.npy", 100)
+          raw("движок/результат/вект-шапки.npy", "движок/данные/вект-шапки.npy", 1_000_000)
+          raw("движок/результат/вект-шапки_ном.npy", "движок/данные/вект-шапки_ном.npy", 1000)
+          # sparse-рука и патч лежат в этом же репозитории
+          for ф in ("спарс_рука.py", "патч-спарс.py"):
+              raw("sparse/" + ф, "движок/" + ф, 500)
+          PY
+          echo "=== ставим патч (пятая рука) ==="
+          cd движок && python патч-спарс.py engine.py && python -c "import ast;ast.parse(open('engine.py').read());print('синтаксис engine.py: OK')"
+
+      - name: "Пересчёт векторов bge-m3 torch 1024 (только если vectors=bge1024)"
+        if: github.event.inputs.vectors == 'bge1024'
+        run: |
+          cd движок
+          python - <<'PY'
+          import importlib.util, sqlite3, numpy as np, time
+          spec = importlib.util.spec_from_file_location("eng", "engine.py")
+          E = importlib.util.module_from_spec(spec); spec.loader.exec_module(E)
+          E.скачать_журнал(); E.перестроить()
+          from sentence_transformers import SentenceTransformer
+          con = sqlite3.connect(E.ИНДЕКС); стр = list(con.execute("SELECT н, текст FROM записи ORDER BY н")); con.close()
+          м = SentenceTransformer("BAAI/bge-m3", device="cpu"); м.max_seq_length = 1024
+          Е, t0 = [], time.time()
+          for i in range(0, len(стр), 8):
+              Е.append(м.encode([с or "" for _, с in стр[i:i+8]], batch_size=8,
+                                normalize_embeddings=True, convert_to_numpy=True).astype(np.float32))
+              print(f"  {min(i+8,len(стр))}/{len(стр)} {time.time()-t0:.0f} с", flush=True)
+          Ф = "данные/вект-записи.npy"
+          np.save(Ф, np.vstack(Е)); np.save(Ф.replace(".npy","_ном.npy"), np.array([н for н,_ in стр], dtype=np.int64))
+          print("векторы 1024 пересчитаны:", len(стр), flush=True)
+          PY
+
+      - name: "ЗАМЕР: контроль #27, затем sparse-рука с перебором веса"
+        env:
+          GITHUB_TOKEN: ${{ secrets.HRANILISHE_PAT }}
+          SPARSE_WEIGHTS: ${{ github.event.inputs.sparse_weight }}
+        run: |
+          cd движок
+          exec > >(tee /tmp/sparse.log) 2>&1
+          echo "=== ОКРУЖЕНИЕ ==="
+          free -m | head -2
+          nproc
+          python - <<'PY'
+          import importlib.util, os, json, sqlite3, traceback, sys, time
+          spec = importlib.util.spec_from_file_location("eng", "engine.py")
+          E = importlib.util.module_from_spec(spec); spec.loader.exec_module(E)
+          итог = {}
+          try:
+              print("RAM доступно:", E.доступно_мб(), "МБ", flush=True)
+              print("> журнал", flush=True)
+              ж = E.скачать_журнал(); print("  журнал:", ж, os.path.getsize(ж)//1024, "КБ", flush=True)
+              print("> индекс", flush=True); зап, куск = E.перестроить()
+              if зап < 2000:
+                  print(f"::error title=индекс::только {зап} записей — журнал не скачался"); sys.exit(1)
+              print(f"  записей {зап}, кусков {куск}", flush=True)
+
+              con = sqlite3.connect("file:данные/поиск-индекс.db?mode=ro", uri=True)
+              досл = [(1951,1952),(1953,1954),(2084,2085),(2086,2087),(2098,2099),(2100,2101)]
+              вопросы = [con.execute("SELECT substr(текст,1,400) FROM записи WHERE н=?", (в,)).fetchone()[0]
+                         for в,_ in досл]
+              пер = json.load(open("перефразы.json", encoding="utf-8"))
+              новые = json.load(open("перефразы-20.json", encoding="utf-8"))
+              con.close()
+              print(f"наборы: дословные {len(досл)} | настроечные {len(пер)} | новые {len(новые)}", flush=True)
+
+              # ---------- спарс-веса всех записей (один раз на весь замер) ----------
+              print("\n=== СЧЁТ SPARSE-ВЕСОВ ВСЕХ ЗАПИСЕЙ ===", flush=True)
+              t0 = time.time()
+              import спарс_рука as СП
+              con = sqlite3.connect("file:данные/поиск-индекс.db?mode=ro", uri=True)
+              стр = list(con.execute("SELECT н, текст FROM записи ORDER BY н")); con.close()
+              СП.посчитать_записи(стр, размер_пачки=int(os.environ.get("СПАРС_ПАЧКА", "8")))
+              print(f"счёт весов занял {time.time()-t0:.0f} с", flush=True)
+
+              def прогон(метка, с_рер):
+                  res = {}
+                  for имя, пары, ключ_в, ключ_о in (
+                          ("досл", list(zip(вопросы, досл)), None, None),
+                          ("настр", пер, "вопрос", "ответ"),
+                          ("новые", новые, "вопрос", "ответ")):
+                      с = х = 0
+                      промахи = []
+                      for элемент in пары:
+                          if ключ_в:
+                              в, о_н = элемент[ключ_в], элемент[ключ_о]
+                          else:
+                              в, (_, о_н) = элемент
+                          номера = [р["н"] for р in E.искать(в, 10, с_реранком=с_рер)]
+                          if о_н in номера:
+                              с += 1.0/(номера.index(о_н)+1); х += 1
+                          else:
+                              промахи.append(о_н)
+                      res[имя] = (х, с/max(len(пары),1), len(пары), промахи)
+                  общ = 0.30*res["досл"][1] + 0.45*res["настр"][1] + 0.25*res["новые"][1]
+                  res["общ"] = общ
+                  print(f"{метка}: досл {res['досл'][0]}/{res['досл'][2]} {res['досл'][1]:.3f} | "
+                        f"настр {res['настр'][0]}/{res['настр'][2]} {res['настр'][1]:.3f} | "
+                        f"новые {res['новые'][0]}/{res['новые'][2]} {res['новые'][1]:.3f} | "
+                        f"ОБЩ {общ:.4f}", flush=True)
+                  if res["настр"][3] or res["новые"][3]:
+                      print(f"   промахи: настр {res['настр'][3]} новые {res['новые'][3]}", flush=True)
+                  return res
+
+              # ---------- A. КОНТРОЛЬ: тот же движок с выключенной рукой ----------
+              print("\n=== A. КОНТРОЛЬ ПФ_СПАРС=0 (обязан повторить #27: 0.852|0.783|0.749) ===", flush=True)
+              os.environ["ПФ_СПАРС"] = "0"
+              Е_без = прогон("A без sparse, с реранком 0.6 ", True)
+              итог["A_контроль_без_спарс"] = {к: v for к, v in Е_без.items() if к != "общ"} | {"общ": Е_без["общ"]}
+
+              # ---------- B. sparse ----------
+              print("\n=== B. СО SPARSE ===", flush=True)
+              os.environ["ПФ_СПАРС"] = "1"
+              веса = [x.strip() for x in os.environ.get("SPARSE_WEIGHTS", "0.2,0.3,0.4,0.6").split(",") if x.strip()] or ["0.3"]
+              # реранкер уже прогрет, наборы те же — идёт по кэшу
+              for w in веса:
+                  os.environ["ПФ_ВЕС_СПАРС"] = w
+                  print(f"\n--- вес sparse {w} ---", flush=True)
+                  б = прогон(f"B sparse {w}, с реранком 0.6", True)
+                  итог[f"B_спарс_{w}"] = {к: v for к, v in б.items() if к != "общ"} | {"общ": б["общ"]}
+
+              # ---------- В. вывод ----------
+              print("\n=== СВОДКА ===", flush=True)
+              база = 0.7952
+              print(f"#27 эталон:                ОБЩ 0.7952", flush=True)
+              for к, v in итог.items():
+                  if isinstance(v, dict) and "общ" in v:
+                      знак = "+" if v["общ"] > база else ""
+                      print(f"{к:<26} ОБЩ {v['общ']:.4f}  ({знак}{v['общ']-база:.4f} к #27)", flush=True)
+              json.dump(итог, open("спарс-результат.json", "w", encoding="utf-8"),
+                        ensure_ascii=False, indent=1)
+              print("\nспарс-результат.json записан", flush=True)
+          except Exception:
+              traceback.print_exc()
+              print("::error title=замер sparse::" + repr(sys.exc_info()[1])[:250]); sys.exit(1)
+          PY
+
+      - name: Лог в артефакт
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sparse-eval-log
+          path: |
+            /tmp/sparse.log
+            движок/спарс-результат.json
+            движок/данные/спарс-записи.jsonl
+          retention-days: 14
