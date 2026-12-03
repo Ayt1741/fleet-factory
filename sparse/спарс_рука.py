@@ -85,6 +85,27 @@ def _ручная_модель():
     return Ручная()
 
 
+def _веса_из(рез, сколько):
+    """FlagEmbedding возвращает НА ВЕСЬ батч словарь:
+         {"dense_vecs": [...], "lexical_weights": [ {tid: w}, ... ], "colbert_vecs": [...]}
+       Перебирать сам словарь нельзя — получишь строки-ключи (на этом упал первый прогон).
+       Возвращает список словарей весов длиной сколько."""
+    if isinstance(рез, list):
+        выход = []
+        for э in рез:
+            if isinstance(э, dict) and "lexical_weights" in э:
+                выход.append(э["lexical_weights"])
+            else:
+                выход.append(э)
+        return выход
+    if isinstance(рез, dict):
+        в = рез.get("lexical_weights", рез)
+        if isinstance(в, list):
+            return в
+        return [в]
+    return [рез]
+
+
 def посчитать_записи(тексты, размер_пачки=8, макс_токенов=1024, каждые=200):
     """тексты: [(номер, текст)] → пишет ФАЙЛ. Возвращает число записей."""
     м = модель()
@@ -97,8 +118,8 @@ def посчитать_записи(тексты, размер_пачки=8, м�
             пачка = тексты[i:i + размер_пачки]
             рез = м.encode([т or " " for _, т in пачка], batch_size=размер_пачки,
                            max_length=макс_токенов, return_sparse=True)
-            for (н, _), р in zip(пачка, рез):
-                вес = р.get("lexical_weights", р) if isinstance(р, dict) else р
+            веса_пачки = _веса_из(рез, len(пачка))
+            for (н, _), вес in zip(пачка, веса_пачки):
                 # ключи могут прийти как int — приводим к строке для JSON
                 вес = {str(k): round(float(v), 6) for k, v in вес.items() if float(v) > 0}
                 ф.write(json.dumps({"н": int(н), "в": вес}, ensure_ascii=False) + "\n")
@@ -130,8 +151,8 @@ def загрузить():
 
 def вектор_запроса(текст):
     м = модель()
-    рез = м.encode([текст or " "], batch_size=1, max_length=1024, return_sparse=True)[0]
-    вес = рез.get("lexical_weights", рез) if isinstance(рез, dict) else рез
+    рез = м.encode([текст or " "], batch_size=1, max_length=1024, return_sparse=True)
+    вес = _веса_из(рез, 1)[0]
     return {str(k): float(v) for k, v in вес.items() if float(v) > 0}
 
 
@@ -161,9 +182,25 @@ def рука(текст, сколько=400):
     return скоры
 
 
+def самотест():
+    """Проверка разбора БЕЗ модели: ловит именно ту ошибку, что уронила прогон 1.
+    Закон К12: у прибора обязан быть негатив — словарь-обёртка не должен
+    приниматься за словарь весов."""
+    обёртка = {"dense_vecs": [[0.1, 0.2]], "lexical_weights": [{"11": 0.5, "22": 0.3}]}
+    о = _веса_из(обёртка, 1)
+    assert isinstance(о[0], dict) and о[0].get("11") == 0.5, f"обёртка разобрана неверно: {о}"
+    о2 = _веса_из([{"lexical_weights": {"7": 1.0}}], 1)
+    assert о2[0]["7"] == 1.0, f"список разобран неверно: {о2}"
+    о3 = _веса_из({"5": 0.9}, 1)
+    assert о3[0]["5"] == 0.9, f"плоский словарь разобран неверно: {о3}"
+    print("самотест разбора весов: 3/3")
+
+
 if __name__ == "__main__":
     import sys
-    if len(sys.argv) > 1 and sys.argv[1] == "считай":
+    if len(sys.argv) > 1 and sys.argv[1] == "самотест":
+        самотест()
+    elif len(sys.argv) > 1 and sys.argv[1] == "считай":
         import sqlite3
         con = sqlite3.connect(sys.argv[2] if len(sys.argv) > 2 else "данные/поиск-индекс.db")
         стр = [(н, т) for н, т in con.execute("SELECT н, текст FROM записи ORDER BY н")]
